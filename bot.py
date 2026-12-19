@@ -1,16 +1,4 @@
-cator()
-
-    df["ema21"] = EMAIndicator(
-        close=df["close"], window=21
-    ).ema_indicator()
-
-    df["rsi"] = RSIIndicator(
-        close=df["close"], window=14
-    ).rsi()
-
-    macd = MACD(close=df["close"])
-    df["macd"] = macd.macd()
-    df["macd_signal"] = macd.macd_signal()
+.macd_signal()
 
     candle = df.iloc[-2]
 
@@ -36,7 +24,9 @@ cator()
         signal = "⚪ ПРОПУСК"
         reason = "Нет достаточного подтверждения"
 
-    return (
+    candle_time = str(candle["datetime"])
+
+    result = (
         "🤖 BINARIUM SIGNAL\n\n"
         "💱 EUR/USD\n"
         f"📊 Сигнал: {signal}\n"
@@ -45,9 +35,11 @@ cator()
         f"📉 EMA 9: {candle['ema9']:.5f}\n"
         f"📉 EMA 21: {candle['ema21']:.5f}\n"
         f"🧠 Причина: {reason}\n"
-        f"🕒 Свеча UTC: {candle['datetime']}\n\n"
+        f"🕒 Свеча UTC: {candle_time}\n\n"
         "⚠️ Тестовый режим. Результат не гарантирован."
     )
+
+    return result, candle_time
 
 
 def main():
@@ -56,38 +48,50 @@ def main():
     try:
         process_updates(state)
     except Exception as error:
-        print("Ошибка обработки подписчиков:", error)
+        print("Ошибка обработки команд:", error)
+        save_state(state)
 
-    subscribers = state.get("subscribers", [])
+    subscribers = state["subscribers"]
 
     if not subscribers:
-        print("Пока нет подписчиков.")
-        save_state(state)
+        print("Подписчиков пока нет.")
         return
 
     try:
-        message = analyze()
+        message, candle_time = analyze()
     except Exception as error:
+        print("Ошибка анализа:", error)
         message = (
             "⚠️ BINARIUM SIGNAL\n"
             "Не удалось выполнить анализ EUR/USD.\n"
-            f"Причина: {str(error)[:300]}"
+            f"Причина: {str(error)[:250]}"
         )
+        candle_time = None
+
+    # Не отправляем один и тот же анализ повторно
+    if candle_time and state["last_candle"] == candle_time:
+        print("Эта свеча уже отправлялась.")
+        return
+
+    failed = []
 
     for chat_id in subscribers:
         try:
-            telegram_request(
-                "sendMessage",
-                {"chat_id": chat_id, "text": message}
-            )
-            print("Сообщение отправлено:", chat_id)
+            send_message(chat_id, message)
+            print("Отправлено:", chat_id)
 
         except Exception as error:
             print("Ошибка отправки:", chat_id, error)
 
-            # Удаляем пользователя, если он заблокировал бота
             if "bot was blocked" in str(error).lower():
-                state["subscribers"].remove(chat_id)
+                failed.append(chat_id)
+
+    for chat_id in failed:
+        if chat_id in state["subscribers"]:
+            state["subscribers"].remove(chat_id)
+
+    if candle_time:
+        state["last_candle"] = candle_time
 
     save_state(state)
 
