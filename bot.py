@@ -154,7 +154,7 @@ def main():
 
     state = load_state()
     process_updates(state)
-    ve_state(state)
+    save_state(state)
 
     if not state["subscribers"]:
         print("Пока нет подписчиков.")
