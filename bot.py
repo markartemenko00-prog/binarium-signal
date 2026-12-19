@@ -496,7 +496,7 @@ def broadcast(state):
                 keyboard=True
             )
 
-        exceptException as error:
+        except Exception as error:
             print(f"Message error: {error}")
 
 
