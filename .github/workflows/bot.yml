@@ -1,55 +1,30 @@
-name: Binarium Signal
+name: Binarium Signal Bot
 
 on:
   workflow_dispatch:
   schedule:
     - cron: "*/5 * * * *"
 
-permissions:
-  contents: write
-
-concurrency:
-  group: binarium-signal
-  cancel-in-progress: false
-
 jobs:
   run-bot:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Получение кода
+      - name: Download repository
         uses: actions/checkout@v4
 
-      - name: Установка Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Установка библиотек
-        run: pip install -r requirements.txt
-        - name: Restore bot subscribers
-        uses: actions/cache@v4
-        with:
-          path: subscribers.json
-          key: binarium-state-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            binarium-state-
+      - name: Install libraries
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
-      - name: Запуск бота
+      - name: Run bot
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TWELVE_DATA_KEY: ${{ secrets.TWELVE_DATA_KEY }}
         run: python bot.py
-
-      - name: Сохранение подписчиков
-        if: always()
-        run: |
-          if [ -f subscribers.json ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add subscribers.json
-            if ! git diff --cached --quiet; then
-              git commit -m "Обновление списка подписчиков"
-              git push
-            fi
-          fi
