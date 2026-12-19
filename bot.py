@@ -3,8 +3,10 @@ import json
 import requests
 import pandas as pd
 
-from ta.trend import EMAIndicator, MACD
+from datetime import datetime, timezone, timedelta
+from ta.trend import EMAIndicator, MACD, ADXIndicator
 from ta.momentum import RSIIndicator
+from ta.volatility import AverageTrueRange
 
 
 # =====================================
@@ -16,16 +18,17 @@ API_KEY = os.getenv("TWELVE_DATA_KEY")
 
 PAIR = "EUR/USD"
 INTERVAL = "1min"
+CONFIRM_INTERVAL = "5min"
 
 STATE_FILE = "subscribers.json"
+
+TG_URL = f"https://api.telegram.org/bot{TOKEN}"
 
 if not TOKEN:
     raise ValueError("TELEGRAM_TOKEN is missing")
 
 if not API_KEY:
     raise ValueError("TWELVE_DATA_KEY is missing")
-
-TG_URL = f"https://api.telegram.org/bot{TOKEN}"
 
 
 # =====================================
@@ -73,7 +76,7 @@ def telegram(method, data=None):
     if not result.get("ok"):
         raise RuntimeError(str(result))
 
-    return result.get("result")
+    return result.get("result", [])
 
 
 def send_message(chat_id, text, keyboard=False):
@@ -102,23 +105,24 @@ def answer_callback(callback_id):
         "answerCallbackQuery",
         {
             "callback_query_id": callback_id,
-            "text": "Запускаю анализ EUR/USD..."
+            "text": "Анализирую EUR/USD..."
         }
     )
 
 
 # =====================================
-# АНАЛИЗ EUR/USD
+# ПОЛУЧЕНИЕ СВЕЧЕЙ
 # =====================================
 
-def analyze():
+def get_candles(interval):
 
     response = requests.get(
         "https://api.twelvedata.com/time_series",
         params={
             "symbol": PAIR,
-            "interval": INTERVAL,
-            "outputsize": 100,
+            "interval": interval,
+            "outputsize": 200,
+            "timezone": "UTC",
             "apikey": API_KEY
         },
         timeout=30
@@ -129,49 +133,70 @@ def analyze():
 
     if "values" not in data:
         raise RuntimeError(
-            data.get("message", "Failed to get market data")
+            data.get("message", "Не удалось получить котировки")
         )
 
     df = pd.DataFrame(data["values"])
 
-    if len(df) < 40:
-        raise RuntimeError("Not enough candles for analysis")
-
-    df["close"] = pd.to_numeric(
-        df["close"],
-        errors="coerce"
-    )
+    for column in ["open", "high", "low", "close"]:
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce"
+        )
 
     df["datetime"] = pd.to_datetime(
         df["datetime"],
+        utc=True,
         errors="coerce"
     )
 
-    df = df.dropna(subset=["close", "datetime"])
+    df = df.dropna(
+        subset=["open", "high", "low", "close", "datetime"]
+    )
 
-    df = df.sort_values(
-        "datetime"
-    ).reset_index(drop=True)
+    df = df.sort_values("datetime").reset_index(drop=True)
 
-    # EMA 9
+    minutes = 1 if interval == "1min" else 5
+
+    # Исключаем свечи, которые ещё могут формироваться.
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        minutes=minutes,
+        seconds=5
+    )
+
+    df = df[df["datetime"] <= cutoff].reset_index(drop=True)
+
+    if len(df) < 60:
+        raise RuntimeError(
+            f"Недостаточно закрытых свечей для {interval}"
+        )
+
+    return df
+
+
+# =====================================
+# ИНДИКАТОРЫ
+# =====================================
+
+def calculate_indicators(df):
+
+    df = df.copy()
+
     df["ema9"] = EMAIndicator(
         close=df["close"],
         window=9
     ).ema_indicator()
 
-    # EMA 21
     df["ema21"] = EMAIndicator(
         close=df["close"],
         window=21
     ).ema_indicator()
 
-    # RSI 14
     df["rsi"] = RSIIndicator(
         close=df["close"],
         window=14
     ).rsi()
 
-    # MACD
     macd_indicator = MACD(
         close=df["close"],
         window_fast=12,
@@ -182,67 +207,144 @@ def analyze():
     df["macd"] = macd_indicator.macd()
     df["macd_signal"] = macd_indicator.macd_signal()
 
+    adx_indicator = ADXIndicator(
+        high=df["high"],
+        low=df["low"],
+        close=df["close"],
+        window=14
+    )
+
+    df["adx"] = adx_indicator.adx()
+
+    atr_indicator = AverageTrueRange(
+        high=df["high"],
+        low=df["low"],
+        close=df["close"],
+        window=14
+    )
+
+    df["atr"] = atr_indicator.average_true_range()
+
+    return df
+
+
+# =====================================
+# АНАЛИЗ РЫНКА
+# =====================================
+
+def analyze():
+
+    # Минутный график
+    df = get_candles(INTERVAL)
+    df = calculate_indicators(df)
+
+    # Пятиминутный график
+    df5 = get_candles(CONFIRM_INTERVAL)
+    df5 = calculate_indicators(df5)
+
     last = df.iloc[-1]
+    last5 = df5.iloc[-1]
 
     ema9 = float(last["ema9"])
     ema21 = float(last["ema21"])
     rsi = float(last["rsi"])
     macd = float(last["macd"])
     macd_signal = float(last["macd_signal"])
+    adx = float(last["adx"])
+    atr = float(last["atr"])
+    close = float(last["close"])
 
-    candle_time = str(last["datetime"])
+    ema9_5 = float(last5["ema9"])
+    ema21_5 = float(last5["ema21"])
 
-    indicator_values = [
-        ema9,
-        ema21,
-        rsi,
-        macd,
-        macd_signal
+    values = [
+        ema9, ema21, rsi, macd,
+        macd_signal, adx, atr,
+        ema9_5, ema21_5, close
     ]
 
-    if not all(
-        pd.notna(value)
-        for value in indicator_values
-    ):
-        raise RuntimeError("Indicator calculation failed")
+    if not all(pd.notna(value) for value in values):
+        raise RuntimeError("Ошибка расчёта индикаторов")
 
-    # Условия прогноза
-    up = (
-        ema9 > ema21
-        and rsi >= 52
-        and macd > macd_signal
-    )
+    # Проверка направления
+    up_checks = [
+        ema9 > ema21,
+        ema9_5 > ema21_5,
+        rsi >= 52,
+        macd > macd_signal,
+        adx >= 18,
+        close > ema21
+    ]
 
-    down = (
-        ema9 < ema21
-        and rsi <= 48
-        and macd < macd_signal
-    )
+    down_checks = [
+        ema9 < ema21,
+        ema9_5 < ema21_5,
+        rsi <= 48,
+        macd < macd_signal,
+        adx >= 18,
+        close < ema21
+    ]
 
-    if up:
+    up_score = sum(up_checks)
+    down_score = sum(down_checks)
+
+    # Поддержка и сопротивление
+    previous = df.iloc[-31:-1]
+
+    support = float(previous["low"].min())
+    resistance = float(previous["high"].max())
+
+    # Не входим слишком близко к уровням
+    room_up = (resistance - close) > atr * 0.5
+    room_down = (close - support) > atr * 0.5
+
+    if up_score >= 5 and room_up:
         signal = "🟢 ВВЕРХ"
+        score = up_score
 
-    elif down:
+    elif down_score >= 5 and room_down:
         signal = "🔴 ВНИЗ"
+        score = down_score
 
     else:
         signal = "⚪ ПРОПУСК"
+        score = max(up_score, down_score)
+
+    if signal == "⚪ ПРОПУСК":
+        strength = "Недостаточно подтверждений"
+
+    elif score == 6:
+        strength = "Сильный по набору условий"
+
+    else:
+        strength = "Средний по набору условий"
+
+    candle_time = str(last["datetime"])
 
     message = (
         "📊 BINARIUM SIGNAL\n\n"
         f"Валютная пара: {PAIR}\n"
-        f"Таймфрейм: {INTERVAL}\n\n"
-        f"Прогноз: {signal}\n\n"
+        "Таймфрейм: 1 минута\n"
+        "Подтверждение: 5 минут\n\n"
+        f"Прогноз: {signal}\n"
+        f"Сила сигнала: {strength}\n"
+        f"Совпадений: {score}/6\n\n"
         "📈 ПОКАЗАТЕЛИ:\n"
         f"EMA 9: {ema9:.5f}\n"
         f"EMA 21: {ema21:.5f}\n"
         f"RSI 14: {rsi:.2f}\n"
         f"MACD: {macd:.6f}\n"
-        f"Сигнал MACD: {macd_signal:.6f}\n\n"
+        f"Сигнал MACD: {macd_signal:.6f}\n"
+        f"ADX: {adx:.2f}\n\n"
+        "📍 УРОВНИ:\n"
+        f"Поддержка: {support:.5f}\n"
+        f"Сопротивление: {resistance:.5f}\n\n"
+        f"Цена закрытия: {close:.5f}\n"
         f"Время свечи: {candle_time}\n\n"
         "⚠️ Это экспериментальный технический анализ. "
-        "Он не гарантирует правильного направления цены. "
-        "Сначала проверяй сигналы на демо-счёте."
+        "Сила сигнала не является вероятностью успеха. "
+        "Прогноз не гарантирует правильного направления цены. "
+        "Проверяй результаты на демо-счёте."
     )
 
     return message, candle_time
@@ -259,10 +361,7 @@ def process_updates(state):
         {
             "offset": state["last_update_id"] + 1,
             "timeout": 0,
-            "allowed_updates": [
-                "message",
-                "callback_query"
-            ]
+            "allowed_updates": ["message", "callback_query"]
         }
     )
 
@@ -272,7 +371,6 @@ def process_updates(state):
 
         try:
 
-            # Команды пользователя
             if "message" in update:
 
                 message = update["message"]
@@ -291,7 +389,7 @@ def process_updates(state):
                         "Привет! 👋\n\n"
                         "Добро пожаловать в Binarium Signal.\n\n"
                         "Нажми кнопку ниже, чтобы получить "
-                        "прогноз EUR/USD.\n\n"
+                        "анализ EUR/USD.\n\n"
                         "Для отключения рассылки напиши /stop.",
                         keyboard=True
                     )
@@ -305,7 +403,7 @@ def process_updates(state):
 
                     send_message(
                         chat_id,
-                        "Автоматическая рассылка отключена.\n\n"
+                        "Автоматическая рассылка отключена.\n"
                         "Для повторного подключения напиши /start."
                     )
 
@@ -320,11 +418,13 @@ def process_updates(state):
                         keyboard=True
                     )
 
-            # Нажатие кнопки
             elif "callback_query" in update:
 
                 callback = update["callback_query"]
                 callback_id = callback["id"]
+
+                if not callback.get("message"):
+                    continue
 
                 chat_id = callback["message"]["chat"]["id"]
                 action = callback.get("data")
@@ -339,7 +439,8 @@ def process_updates(state):
                         send_message(
                             chat_id,
                             forecast,
-                            keyboard=True)
+                            keyboard=True
+                        )
 
                     except Exception as error:
 
@@ -347,15 +448,17 @@ def process_updates(state):
 
                         send_message(
                             chat_id,
-                            "Не удалось получить прогноз.\n\n"
+                            "Не удалось получить анализ.\n\n"
                             f"Причина: {error}",
                             keyboard=True
                         )
 
         except Exception as error:
+
             print(f"Update error: {error}")
 
         finally:
+
             state["last_update_id"] = update_id
             save_state(state)
 
@@ -393,7 +496,7 @@ def broadcast(state):
                 keyboard=True
             )
 
-        except Exception as error:
+        exceptException as error:
             print(f"Message error: {error}")
 
 
