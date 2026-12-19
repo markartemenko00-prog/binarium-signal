@@ -15,15 +15,26 @@ def telegram(method, data=None):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}"
     response = requests.post(url, json=data or {}, timeout=30)
     response.raise_for_status()
-    return response.json()
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError(f"Ошибка Telegram: {result}")
+
+    return result
 
 
 def load_state():
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as file:
-            return json.load(file)
+            state = json.load(file)
     except (FileNotFoundError, json.JSONDecodeError):
-        return {"subscribers": [], "last_candle": ""}
+        state = {}
+
+    state.setdefault("subscribers", [])
+    state.setdefault("last_candle", "")
+    state.setdefault("last_update_id", 0)
+
+    return state
 
 
 def save_state(state):
@@ -39,12 +50,16 @@ def send_message(chat_id, message):
 
 
 def process_updates(state):
-    result = telegram("getUpdates", {"offset": -1, "timeout": 0})
+    result = telegram("getUpdates", {
+        "offset": state["last_update_id"] + 1,
+        "timeout": 0
+    })
 
     for update in result.get("result", []):
+        state["last_update_id"] = update["update_id"]
+
         message = update.get("message", {})
-        chat = message.get("chat", {})
-        chat_id = chat.get("id")
+        chat_id = message.get("chat", {}).get("id")
         command = message.get("text", "").strip().lower()
 
         if not chat_id:
@@ -65,23 +80,20 @@ def process_updates(state):
             if chat_id in state["subscribers"]:
                 state["subscribers"].remove(chat_id)
 
-            send_message(
-                chat_id,
-                "Рассылка отключена. Чтобы подписаться снова, напиши /start."
-            )
+            send_message(chat_id, "Рассылка отключена.")
 
         elif command == "/help":
             send_message(
                 chat_id,
-                "Команды:\n/start — подписаться\n/stop — отписаться"
+                "/start — подписаться\n/stop — отписаться"
             )
+
+    save_state(state)
 
 
 def analyze():
-    url = "https://api.twelvedata.com/time_series"
-
     response = requests.get(
-        url,
+        "https://api.twelvedata.com/time_series",
         params={
             "symbol": "EUR/USD",
             "interval": "1min",
@@ -100,11 +112,12 @@ def analyze():
         )
 
     df = pd.DataFrame(data["values"])
-    df["close"] = pd.to_numeric(df["close"])
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df = df.dropna(subset=["close"])
     df = df.sort_values("datetime").reset_index(drop=True)
 
     if len(df) < 30:
-        raise RuntimeError("Недостаточно данных для анализа")
+        raise RuntimeError("Недостаточно данных")
 
     df["ema9"] = EMAIndicator(
         df["close"], window=9
@@ -123,72 +136,143 @@ def analyze():
     df["macd_signal"] = macd.macd_signal()
 
     last = df.iloc[-1]
-    previous = df.iloc[-2]
 
-    signal = "ПРОПУСК"
+    ema9 = float(last["ema9"])
+    ema21 = float(last["ema21"])
+    rsi = float(last["rsi"])
+    macd_value = float(last["macd"])
+    macd_signal = float(last["macd_signal"])
 
-    if (
-        last["ema9"] > last["ema21"]
-        and last["rsi"] > 50
-        and last["macd"] > last["macd_signal"]
-        and previous["ema9"] <= previous["ema21"]
-    ):
-        signal = "ВВЕРХ"
+    # Проверяем наличие объёма в данных Twelve Data.
+    volume_status = "НЕДОСТУПЕН"
+    volume_text = "Источник не предоставил объём"
+    volume_ok = False
 
-    elif (
-        last["ema9"] < last["ema21"]
-        and last["rsi"] < 50
-        and last["macd"] < last["macd_signal"]
-        and previous["ema9"] >= previous["ema21"]
-    ):
-        signal = "ВНИЗ"
+    if "volume" in df.columns:
+        df["volume"] = pd.to_numeric(
+            df["volume"], errors="coerce"
+        )
 
-    return signal, str(last["datetime"])
+        previous_volumes = df["volume"].iloc[-21:-1].dropna()
+        current_volume = df["volume"].iloc[-1]
+
+        if (
+            len(previous_volumes) == 20
+            and pd.notna(current_volume)
+            and previous_volumes.mean() > 0
+        ):
+            average_volume = float(previous_volumes.mean())
+            current_volume = float(current_volume)
+
+            volume_ratio = current_volume / average_volume
+
+            volume_ok = volume_ratio >= 1.2
+            volume_status = "ПОВЫШЕН" if volume_ok else "НИЖЕ ПОРОГА"
+
+            volume_text = (
+                f"Текущий: {current_volume:.2f}\n"
+                f"Средний за 20 свечей: {average_volume:.2f}\n"
+                f"Относительный объём: {volume_ratio:.2f}x"
+            )
+
+    if ema9 > ema21:
+        trend = "ВВЕРХ"
+    elif ema9 < ema21:
+        trend = "ВНИЗ"
+    else:
+        trend = "БОКОВОЕ ДВИЖЕНИЕ"
+
+    reasons = []
+
+    if trend == "ВВЕРХ":
+        if rsi >= 52 and macd_value > macd_signal:
+            if volume_ok:
+                signal = "ВВЕРХ"
+            elif volume_status == "НЕДОСТУПЕН":
+                signal = "ПРОПУСК"
+                reasons.append("Нет достоверных данных об объёме")
+            else:
+                signal = "ПРОПУСК"
+                reasons.append("Объём недостаточно высокий")
+        else:
+            signal = "ПРОПУСК"
+            if rsi < 52:
+                reasons.append("RSI не подтвердил рост")
+            if macd_value <= macd_signal:
+                reasons.append("MACD не подтвердил рост")
+
+    elif trend == "ВНИЗ":
+        if rsi <= 48 and macd_value < macd_signal:
+            if volume_ok:
+                signal = "ВНИЗ"
+            elif volume_status == "НЕДОСТУПЕН":
+                signal = "ПРОПУСК"
+                reasons.append("Нет достоверных данных об объёме")
+            else:
+                signal = "ПРОПУСК"
+                reasons.append("Объём недостаточно высокий")
+        else:
+            signal = "ПРОПУСК"
+            if rsi > 48:
+                reasons.append("RSI не подтвердил снижение")
+            if macd_value >= macd_signal:
+                reasons.append("MACD не подтвердил снижение")
+
+    else:
+        signal = "ПРОПУСК"
+        reasons.append("Нет выраженного направления тренда")
+
+    if signal != "ПРОПУСК" and not reasons:
+        reasons.append("Все условия стратегии совпали")
+
+    message = (
+        "Binarium Signal\n"
+        "EUR/USD | 1 минута\n\n"
+        f"РЕЗУЛЬТАТ: {signal}\n"
+        f"ТРЕНД: {trend}\n\n"
+        f"EMA 9: {ema9:.5f}\n"
+        f"EMA 21: {ema21:.5f}\n"
+        f"RSI: {rsi:.2f}\n"
+        f"MACD: {macd_value:.6f}\n"
+        f"MACD Signal: {macd_signal:.6f}\n\n"
+        f"ОБЪЁМ: {volume_status}\n"
+        f"{volume_text}\n\n"
+        f"Причина: {'; '.join(reasons)}\n"
+        f"Свеча: {last['datetime']}\n\n"
+        "Экспериментальный анализ. Не гарантия результата. "
+        "Проверяй на демо-счёте."
+    )
+
+    return str(last["datetime"]), message
 
 
 def main():
     if not TELEGRAM_TOKEN or not TWELVE_DATA_KEY:
-        raise RuntimeError(
-            "Не найдены TELEGRAM_TOKEN или TWELVE_DATA_KEY в секретах GitHub"
-        )
+        raise RuntimeError("Проверь секреты GitHub")
 
     state = load_state()
     process_updates(state)
-    save_state(state)
 
     if not state["subscribers"]:
         print("Пока нет подписчиков.")
         return
 
-    try:
-        signal, candle_time = analyze()
+    candle_time, message = analyze()
 
-        if candle_time == state.get("last_candle"):
-            print("Эта свеча уже обработана.")
-            return
+    if candle_time == state["last_candle"]:
+        print("Эта свеча уже обработана.")
+        return
 
-        message = (
-            "Binarium Signal\n"
-            "EUR/USD | 1 минута\n\n"
-            f"Сигнал: {signal}\n"
-            f"Свеча: {candle_time}\n\n"
-            "Это экспериментальный технический сигнал, "
-            "не гарантия результата. Проверяй на демо-счёте."
-        )
+    print(message)
 
-        for chat_id in list(state["subscribers"]):
-            try:
-                send_message(chat_id, message)
-            except Exception as error:
-                print(
-                    f"Не удалось отправить сообщение {chat_id}: {error}"
-                )
+    for chat_id in list(state["subscribers"]):
+        try:
+            send_message(chat_id, message)
+        except Exception as error:
+            print(f"Ошибка отправки {chat_id}: {error}")
 
-        state["last_candle"] = candle_time
-        save_state(state)
-
-    except Exception as error:
-        print(f"Ошибка анализа: {error}")
+    state["last_candle"] = candle_time
+    save_state(state)
 
 
 if __name__ == "__main__":
