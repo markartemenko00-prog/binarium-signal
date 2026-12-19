@@ -7,48 +7,48 @@ from ta.trend import EMAIndicator, MACD
 from ta.momentum import RSIIndicator
 
 
-# =========================
+# ==============================
 # НАСТРОЙКИ
-# =========================
+# ==============================
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-TWELVE_DATA_KEY = os.getenv("TWELVE_DATA_KEY")
+TOKEN = os.getenv("TELEGRAM_TOKEN")
+API_KEY = os.getenv("TWELVE_DATA_KEY")
 
 PAIR = "EUR/USD"
 INTERVAL = "1min"
 
 STATE_FILE = "subscribers.json"
 
-if not TELEGRAM_TOKEN:
+if not TOKEN:
     raise ValueError("Не найден TELEGRAM_TOKEN")
 
-if not TWELVE_DATA_KEY:
+if not API_KEY:
     raise ValueError("Не найден TWELVE_DATA_KEY")
 
+TG_URL = f"https://api.telegram.org/bot{TOKEN}"
 
-# =========================
-# СОСТОЯНИЕ БОТА
-# =========================
+
+# ==============================
+# СОХРАНЕНИЕ ДАННЫХ
+# ==============================
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as file:
-                state = json.load(file)
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as file:
+            state = json.load(file)
 
-                state.setdefault("subscribers", [])
-                state.setdefault("last_candle", "")
-                state.setdefault("last_update_id", 0)
+        state.setdefault("subscribers", [])
+        state.setdefault("last_candle", "")
+        state.setdefault("last_update_id", 0)
 
-                return state
-        except Exception:
-            pass
+        return state
 
-    return {
-        "subscribers": [],
-        "last_candle": "",
-        "last_update_id": 0
-    }
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {
+            "subscribers": [],
+            "last_candle": "",
+            "last_update_id": 0
+        }
 
 
 def save_state(state):
@@ -56,18 +56,15 @@ def save_state(state):
         json.dump(state, file, ensure_ascii=False, indent=2)
 
 
-# =========================
+# ==============================
 # TELEGRAM
-# =========================
-
-TELEGRAM_URL = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
-
+# ==============================
 
 def telegram(method, data=None):
     response = requests.post(
-        f"{TELEGRAM_URL}/{method}",
+        f"{TG_URL}/{method}",
         json=data or {},
-        timeout=20
+        timeout=30
     )
 
     response.raise_for_status()
@@ -100,51 +97,51 @@ def send_message(chat_id, text, keyboard=False):
     telegram("sendMessage", data)
 
 
-def answer_callback(callback_id, text="Анализирую EUR/USD..."):
+def answer_callback(callback_id):
     telegram("answerCallbackQuery", {
         "callback_query_id": callback_id,
-        "text": text
+        "text": "Анализирую EUR/USD..."
     })
 
 
-# =========================
-# АНАЛИЗ EUR/USD
-# =========================
+# ==============================
+# АНАЛИЗ РЫНКА
+# ==============================
 
 def analyze():
 
-    url = "https://api.twelvedata.com/time_series"
-
-    params = {
-        "symbol": PAIR,
-        "interval": INTERVAL,
-        "outputsize": 100,
-        "apikey": TWELVE_DATA_KEY
-    }
-
     response = requests.get(
-        url,
-        params=params,
-        timeout=20
+        "https://api.twelvedata.com/time_series",
+        params={
+            "symbol": PAIR,
+            "interval": INTERVAL,
+            "outputsize": 100,
+            "apikey": API_KEY
+        },
+        timeout=30
     )
 
     response.raise_for_status()
-    result = response.json()
+    data = response.json()
 
-    if "values" not in result:
+    if "values" not in data:
         raise RuntimeError(
-            result.get("message", "Не удалось получить котировки")
+            data.get("message", "Ошибка получения котировок")
         )
 
-    df = pd.DataFrame(result["values"])
+    df = pd.DataFrame(data["values"])
 
     if len(df) < 30:
         raise RuntimeError("Недостаточно данных для анализа")
 
-    df["close"] = pd.to_numeric(df["close"], errors="coerce")
-    df = df.dropna(subset=["close"])
+    df["close"] = pd.to_numeric(
+        df["close"],
+        errors="coerce"
+    )
 
     df["datetime"] = pd.to_datetime(df["datetime"])
+
+    df = df.dropna(subset=["close"])
     df = df.sort_values("datetime").reset_index(drop=True)
 
     # EMA 9 и EMA 21
@@ -185,63 +182,37 @@ def analyze():
 
     candle_time = str(last["datetime"])
 
-    # Проверяем, что индикаторы рассчитались
-    values = [ema9, ema21, rsi, macd, macd_signal]
+    if not all(
+        pd.notna(value)
+        for value in [ema9, ema21,rsi, macd, macd_signal]
+    ):
+        raise RuntimeError("Ошибка расчёта индикаторов")
 
-    if not all(pd.notna(value) for value in values):
-        raise RuntimeError("Не удалось рассчитать индикаторы")
-
-    # Условия прогноза
-    reasons = []
-
-    up_conditions = (
+    # Условия сигналов
+    up = (
         ema9 > ema21
         and rsi >= 52
         and macd > macd_signal
     )
 
-    down_conditions = (
+    down = (
         ema9 < ema21
         and rsi <= 48
         and macd < macd_signal
     )
 
-    if up_conditions:
+    if up:
         signal = "🟢 ВВЕРХ"
 
-    elif down_conditions:
+    elif down:
         signal = "🔴 ВНИЗ"
 
     else:
         signal = "⚪ ПРОПУСК"
 
-        if ema9 > ema21:
-            reasons.append("EMA показывает рост")
-        elif ema9 < ema21:
-            reasons.append("EMA показывает снижение")
-        else:
-            reasons.append("Нет выраженного направления EMA")
-
-        if 48 < rsi < 52:
-            reasons.append("RSI находится в нейтральной зоне")
-        elif rsi >= 52:
-            reasons.append("RSI подтверждает рост")
-        else:
-            reasons.append("RSI подтверждает снижение")
-
-        if macd > macd_signal:
-            reasons.append("MACD показывает рост")
-        else:
-            reasons.append("MACD показывает снижение")
-
-    reason_text = ""
-
-    if reasons:
-        reason_text = "\n\nПричина: " + "; ".join(reasons)
-
     message = (
         "📊 BINARIUM SIGNAL\n\n"
-        f"Пара: {PAIR}\n"
+        f"Валютная пара: {PAIR}\n"
         f"Таймфрейм: {INTERVAL}\n\n"
         f"Прогноз: {signal}\n\n"
         "📈 ПОКАЗАТЕЛИ:\n"
@@ -249,27 +220,24 @@ def analyze():
         f"EMA 21: {ema21:.5f}\n"
         f"RSI 14: {rsi:.2f}\n"
         f"MACD: {macd:.6f}\n"
-        f"Сигнал MACD: {macd_signal:.6f}\n"
-        f"{reason_text}\n\n"
-        f"🕒 Свеча: {candle_time}\n\n"
-        "⚠️ Это экспериментальный технический анализ, "
-        "а не гарантия движения цены. Проверяй сигналы "
-        "на демо-счёте. Возможны убытки."
+        f"Сигнал MACD: {macd_signal:.6f}\n\n"
+        f"Время свечи: {candle_time}\n\n"
+        "⚠️ Это экспериментальный технический анализ. "
+        "Он не гарантирует правильного направления цены. "
+        "Сначала проверяй сигналы на демо-счёте."
     )
 
     return message, candle_time
 
 
-# =========================
-# ОБРАБОТКА СООБЩЕНИЙ
-# =========================
+# ==============================
+# ОБРАБОТКА КОМАНД И КНОПОК
+# ==============================
 
 def process_updates(state):
 
-    offset = state["last_update_id"] + 1
-
     updates = telegram("getUpdates", {
-        "offset": offset,
+        "offset": state["last_update_id"] + 1,
         "timeout": 0,
         "allowed_updates": ["message", "callback_query"]
     })
@@ -280,14 +248,14 @@ def process_updates(state):
 
         try:
 
-            # Обычные сообщения
+            # ОБЫЧНЫЕ СООБЩЕНИЯ
             if "message" in update:
 
                 message = update["message"]
                 chat_id = message["chat"]["id"]
-                text = message.get("text", "").strip()
+                command = message.get("text", "").strip()
 
-                if text == "/start":
+                if command == "/start":
 
                     if chat_id not in state["subscribers"]:
                         state["subscribers"].append(chat_id)
@@ -297,16 +265,14 @@ def process_updates(state):
                     send_message(
                         chat_id,
                         "Привет! 👋\n\n"
-                        "Ты подключился к Binarium Signal.\n\n"
+                        "Добро пожаловать в Binarium Signal.\n\n"
                         "Нажми кнопку ниже, чтобы получить "
-                        "индивидуальный прогноз EUR/USD.\n\n"
-                        "Автоматические сигналы также будут "
-                        "приходить сюда.\n\n"
-                        "Для отключения напиши /stop.",
+                        "прогноз EUR/USD.\n\n"
+                        "Для отключения рассылки напиши /stop.",
                         keyboard=True
                     )
 
-                elif text == "/stop":
+                elif command == "/stop":
 
                     if chat_id in state["subscribers"]:
                         state["subscribers"].remove(chat_id)
@@ -315,15 +281,111 @@ def process_updates(state):
 
                     send_message(
                         chat_id,
-                        "Автоматические сигналы отключены.\n"
-                        "Чтобы снова подключиться, напиши /start."
+                        "Рассылка отключена.\n"
+                        "Для повторного подключения напиши /start."
                     )
 
-                elif text == "/help":
+                elif command == "/help":
 
                     send_message(
                         chat_id,
-                        "Команды бота:\n\n"
+                        "Команды:\n\n"
                         "/start — подключиться\n"
                         "/stop — отключить рассылку\n"
-                        "/help — помощь\n\n"
+                        "/help — помощь"
+                    )
+
+            # НАЖАТИЕ КНОПКИ
+            elif "callback_query" in update:
+
+                callback = update["callback_query"]
+
+                callback_id = callback["id"]
+                chat_id = callback["message"]["chat"]["id"]
+                action = callback.get("data")
+
+                if action == "get_forecast":
+
+                    answer_callback(callback_id)
+
+                    try:
+                        forecast, _ = analyze()
+
+                        send_message(
+                            chat_id,
+                            forecast,
+                            keyboard=True
+                        )
+
+                    except Exception as error:
+
+                        send_message(
+                            chat_id,
+                            "Не удалось получить прогноз.\n\n"
+                            f"Ошибка: {error}",
+                            keyboard=True
+                        )
+
+        except Exception as error:
+            print(f"Ошибка обновления: {error}")
+
+        finally:state["last_update_id"] = update_id
+            save_state(state)
+
+
+# ==============================
+# АВТОМАТИЧЕСКАЯ РАССЫЛКА
+# ==============================
+
+def broadcast(state):
+
+    if not state["subscribers"]:
+        print("Подписчиков пока нет.")
+        return
+
+    try:
+        forecast, candle_time = analyze()
+
+    except Exception as error:
+        print(f"Ошибка анализа: {error}")
+        return
+
+    if candle_time == state["last_candle"]:
+        print("Повторная отправка этой свечи отменена.")
+        return
+
+    state["last_candle"] = candle_time
+    save_state(state)
+
+    for chat_id in list(state["subscribers"]):
+
+        try:
+            send_message(
+                chat_id,
+                "🔔 АВТОМАТИЧЕСКИЙ СИГНАЛ\n\n" + forecast,
+                keyboard=True
+            )
+
+        except Exception as error:
+            print(f"Ошибка отправки пользователю: {error}")
+
+
+# ==============================
+# ЗАПУСК БОТА
+# ==============================
+
+def main():
+
+    print("Binarium Signal запущен.")
+
+    state = load_state()
+
+    process_updates(state)
+
+    broadcast(state)
+
+    print("Работа завершена.")
+
+
+if __name__ == "__main__":
+    main()
