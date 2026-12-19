@@ -154,7 +154,6 @@ def main():
 
     state = load_state()
     process_updates(state)
-    sa
     ve_state(state)
 
     if not state["subscribers"]:
