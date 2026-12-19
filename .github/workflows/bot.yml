@@ -27,6 +27,13 @@ jobs:
 
       - name: Установка библиотек
         run: pip install -r requirements.txt
+        - name: Restore bot subscribers
+        uses: actions/cache@v4
+        with:
+          path: subscribers.json
+          key: binarium-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            binarium-state-
 
       - name: Запуск бота
         env:
